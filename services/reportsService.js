@@ -563,16 +563,20 @@ class ReportsService {
       // Base DO grouping expression (matches dispatchPlanningService)
       const baseDoExp = `COALESCE(substring(order_no from '^(DO[-\\/](?:\\d{2}-\\d{2}\\/)?\\d+)'), order_no)`;
 
-      // Report is a snapshot "upto yesterday": the cut-off is today 00:00 IST.
-      // A DO that was still pending at the cut-off stays in the report even if
-      // someone processed it in Dispatch Planning today (actual_3 set after the cut-off).
-      const cutoffExp = `((NOW() AT TIME ZONE 'Asia/Kolkata')::date::timestamp AT TIME ZONE 'Asia/Kolkata')`;
+      // Report is a snapshot "upto <date>" (default: yesterday, IST). The cut-off is
+      // the next day 00:00 IST. A DO that was still pending at the cut-off stays in
+      // the report even if it was processed in Dispatch Planning after it.
+      // upto_date is strictly validated (YYYY-MM-DD) before it is put in the SQL.
+      const uptoDate = /^\d{4}-\d{2}-\d{2}$/.test(String(filters.upto_date || '')) && !isNaN(Date.parse(filters.upto_date))
+        ? `'${filters.upto_date}'::date`
+        : `((NOW() AT TIME ZONE 'Asia/Kolkata')::date - 1)`;
+      const cutoffExp = `((${uptoDate} + 1)::timestamp AT TIME ZONE 'Asia/Kolkata')`;
       const closedTodayExp = `(CASE WHEN actual_3 ~ '^\\d{4}-\\d{2}-\\d{2}' THEN actual_3::timestamptz >= ${cutoffExp} ELSE false END)`;
       const conditions = [
         'planned_3 IS NOT NULL',
         `(actual_3 IS NULL OR ${closedTodayExp})`,
-        // Leave out DOs dated today (IST)
-        `COALESCE(party_so_date, created_at::date) < (NOW() AT TIME ZONE 'Asia/Kolkata')::date`,
+        // Only DOs dated on or before the "upto" date
+        `COALESCE(party_so_date, created_at::date) <= ${uptoDate}`,
       ];
       const params = [];
       let p = 1;

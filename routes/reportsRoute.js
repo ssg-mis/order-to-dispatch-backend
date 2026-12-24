@@ -64,6 +64,7 @@ router.get('/pending-sauda', async (req, res) => {
       customer_name: req.query.customer_name || '',
       order_no:      req.query.order_no      || '',
       depo_name:     req.query.depo_name     || '',
+      upto_date:     req.query.upto_date     || '',
     };
     const data = await reportsService.getPendingSaudaReport(filters);
     res.json({ success: true, data });
