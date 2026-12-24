@@ -578,6 +578,10 @@ class ReportsService {
         // Only DOs dated on or before the "upto" date
         `COALESCE(party_so_date, created_at::date) <= ${uptoDate}`,
       ];
+      // Optional "from" date: only DOs dated on or after it (same strict validation)
+      if (/^\d{4}-\d{2}-\d{2}$/.test(String(filters.from_date || '')) && !isNaN(Date.parse(filters.from_date))) {
+        conditions.push(`COALESCE(party_so_date, created_at::date) >= '${filters.from_date}'::date`);
+      }
       const params = [];
       let p = 1;
       if (filters.customer_name) { conditions.push(`customer_name ILIKE $${p}`); params.push(`%${filters.customer_name}%`); p++; }
