@@ -21,6 +21,9 @@ const { Logger } = require('../utils');
  * also lowers cd.sku_quantity — those boxes went back to the commitment, so they are
  * not counted here. Boxes → MT uses the row's own MT-per-box (sku_weight_mt / sku_quantity).
  */
+// Excess over the commitment pending that may be approved, as % of the commitment qty
+const MAX_EXCESS_PCT = 5;
+
 const PO_PRECLOSE_MT_EXP = `COALESCE(
   GREATEST(COALESCE(od.preclose_qty, 0) - GREATEST(od.order_quantity - cd.sku_quantity, 0), 0)
   * (cd.sku_weight_mt / NULLIF(cd.sku_quantity, 0)), 0)`;
@@ -453,7 +456,7 @@ class CommitmentPunchService {
             FROM commitment_details cd
             JOIN order_dispatch od ON od.order_no = cd.order_no
             WHERE cd.commitment_id = cm.id
-          ), 0) AS po_preclose_qty,
+          ), 0) AS po_preclose_raw_qty,
           COALESCE((
             SELECT SUM(
               CASE 
@@ -484,6 +487,9 @@ class CommitmentPunchService {
         calc AS (
           SELECT base.*,
             GREATEST(base.quantity - base.processed_qty - base.preclose_qty, 0) AS remaining_qty,
+            -- Pre-close PO Qty counts only what is within the commitment qty: the part of
+            -- a closed DO that was above the commitment (approved excess) is left out
+            GREATEST(base.po_preclose_raw_qty - GREATEST(base.processed_qty - base.quantity, 0), 0) AS po_preclose_qty,
             (base.preclosed_at IS NOT NULL OR base.quantity - base.processed_qty - base.preclose_qty <= 0) AS is_closed
           FROM base
         )
@@ -869,6 +875,10 @@ class CommitmentPunchService {
         throw bad(`Requested ${requestedMt.toFixed(4)} MT is within the commitment pending (${bal.pending.toFixed(4)} MT). Process it normally.`);
       }
       const excessMt = requestedMt - Math.max(bal.pending, 0);
+      const maxExcessMt = bal.qty * MAX_EXCESS_PCT / 100;
+      if (excessMt > maxExcessMt + 0.0001) {
+        throw bad(`Excess of ${excessMt.toFixed(4)} MT is more than the allowed ${MAX_EXCESS_PCT}% of the commitment qty (${maxExcessMt.toFixed(4)} MT)`);
+      }
 
       const ins = await client.query(
         `INSERT INTO commitment_excess_requests
@@ -939,6 +949,13 @@ class CommitmentPunchService {
       }
 
       const before = await this.balanceOf(client, cm);
+      // Re-check the limit against the balance as it is now
+      const excessNow = (parseFloat(reqRow.requested_mt) || 0) - Math.max(before.pending, 0);
+      const maxExcessMt = before.qty * MAX_EXCESS_PCT / 100;
+      if (excessNow > maxExcessMt + 0.0001) {
+        const e = new Error(`Excess is now ${excessNow.toFixed(4)} MT, more than the allowed ${MAX_EXCESS_PCT}% (${maxExcessMt.toFixed(4)} MT). Reject this request.`);
+        e.statusCode = 409; throw e;
+      }
       const rows = Array.isArray(reqRow.rows) ? reqRow.rows : JSON.parse(reqRow.rows || '[]');
       const orderNos = [];
       const details = [];
