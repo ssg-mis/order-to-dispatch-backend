@@ -14,6 +14,19 @@
 
 const db = require('../config/db');
 const { Logger } = require('../utils');
+
+/**
+ * MT preclosed (closed for good) on one commitment PO row (cd = commitment_details,
+ * od = order_dispatch). A Dispatch Planning preclose with "transfer to commitment"
+ * also lowers cd.sku_quantity — those boxes went back to the commitment, so they are
+ * not counted here. Boxes → MT uses the row's own MT-per-box (sku_weight_mt / sku_quantity).
+ */
+// Excess over the commitment pending that may be approved, as % of the commitment qty
+const MAX_EXCESS_PCT = 5;
+
+const PO_PRECLOSE_MT_EXP = `COALESCE(
+  GREATEST(COALESCE(od.preclose_qty, 0) - GREATEST(od.order_quantity - cd.sku_quantity, 0), 0)
+  * (cd.sku_weight_mt / NULLIF(cd.sku_quantity, 0)), 0)`;
 const { buildSearchCondition } = require('../utils/searchUtils');
 
 class CommitmentPunchService {
@@ -169,6 +182,38 @@ class CommitmentPunchService {
       await db.query(`ALTER TABLE commitment_main ADD COLUMN IF NOT EXISTS preclose_remarks TEXT`);
       await db.query(`ALTER TABLE commitment_main ADD COLUMN IF NOT EXISTS preclose_user VARCHAR(255)`);
       await db.query(`ALTER TABLE commitment_main ADD COLUMN IF NOT EXISTS preclosed_at TIMESTAMPTZ`);
+      // Excess-quantity approval requests (processing more than the commitment pending)
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS commitment_excess_requests (
+          id SERIAL PRIMARY KEY,
+          commitment_id INTEGER NOT NULL,
+          commitment_no VARCHAR(50),
+          party_name TEXT,
+          oil_type TEXT,
+          status VARCHAR(20) NOT NULL DEFAULT 'Pending',
+          rows JSONB NOT NULL,
+          commitment_qty NUMERIC(15,4),
+          processed_mt_at_request NUMERIC(15,4),
+          preclose_mt_at_request NUMERIC(15,4),
+          pending_mt_at_request NUMERIC(15,4),
+          requested_mt NUMERIC(15,4),
+          excess_mt NUMERIC(15,4),
+          reason TEXT,
+          requested_by VARCHAR(255),
+          requested_by_id INTEGER,
+          requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          reviewed_by VARCHAR(255),
+          reviewed_by_id INTEGER,
+          reviewed_at TIMESTAMPTZ,
+          review_remarks TEXT,
+          pending_mt_at_review NUMERIC(15,4),
+          order_nos TEXT[]
+        )`);
+      // At most one open request per commitment
+      await db.query(`CREATE UNIQUE INDEX IF NOT EXISTS ux_commitment_excess_pending
+        ON commitment_excess_requests (commitment_id) WHERE status = 'Pending'`);
+      // Links a PO row to the approved excess request that created it
+      await db.query(`ALTER TABLE commitment_details ADD COLUMN IF NOT EXISTS excess_request_id INTEGER`);
     } catch (err) {
       Logger.warn('Error in ensureColumns (safe to ignore if columns exist):', err.message);
     }
@@ -390,18 +435,28 @@ class CommitmentPunchService {
             FROM commitment_details cd
             WHERE cd.commitment_id = cm.id
           ), 0) AS processed_qty,
+          -- Delivery = dispatched share of the PO, minus what was preclosed in Dispatch
+          -- Planning (so Delivery + PO Pending + PO Preclose = PO Raised)
           COALESCE((
             SELECT SUM(
-              CASE 
-                WHEN od.order_quantity > 0 THEN 
+              CASE
+                WHEN od.order_quantity > 0 THEN
                   ((od.order_quantity - od.remaining_dispatch_qty) / od.order_quantity) * cd.sku_weight_mt
-                ELSE 0 
+                ELSE 0
               END
+              - ${PO_PRECLOSE_MT_EXP}
             )
             FROM commitment_details cd
             JOIN order_dispatch od ON od.order_no = cd.order_no
             WHERE cd.commitment_id = cm.id
           ), 0) AS delivery_qty,
+          -- PO Preclose (MT): qty preclosed on this commitment's POs in Dispatch Planning
+          COALESCE((
+            SELECT SUM(${PO_PRECLOSE_MT_EXP})
+            FROM commitment_details cd
+            JOIN order_dispatch od ON od.order_no = cd.order_no
+            WHERE cd.commitment_id = cm.id
+          ), 0) AS po_preclose_raw_qty,
           COALESCE((
             SELECT SUM(
               CASE 
@@ -413,7 +468,14 @@ class CommitmentPunchService {
             FROM commitment_details cd
             JOIN order_dispatch od ON od.order_no = cd.order_no
             WHERE cd.commitment_id = cm.id
-          ), 0) AS po_pending_qty
+          ), 0) AS po_pending_qty,
+          -- Excess-quantity request waiting for approval (at most one per commitment)
+          (SELECT er.id FROM commitment_excess_requests er
+            WHERE er.commitment_id = cm.id AND er.status = 'Pending' LIMIT 1) AS pending_excess_request_id,
+          (SELECT er.requested_mt FROM commitment_excess_requests er
+            WHERE er.commitment_id = cm.id AND er.status = 'Pending' LIMIT 1) AS pending_excess_mt,
+          (SELECT COUNT(*)::int FROM commitment_excess_requests er
+            WHERE er.commitment_id = cm.id AND er.status = 'Approved') AS approved_excess_count
         FROM commitment_main cm
         ${whereClause}
       `;
@@ -425,17 +487,21 @@ class CommitmentPunchService {
         calc AS (
           SELECT base.*,
             GREATEST(base.quantity - base.processed_qty - base.preclose_qty, 0) AS remaining_qty,
+            -- Pre-close PO Qty counts only what is within the commitment qty: the part of
+            -- a closed DO that was above the commitment (approved excess) is left out
+            GREATEST(base.po_preclose_raw_qty - GREATEST(base.processed_qty - base.quantity, 0), 0) AS po_preclose_qty,
             (base.preclosed_at IS NOT NULL OR base.quantity - base.processed_qty - base.preclose_qty <= 0) AS is_closed
           FROM base
         )
         SELECT calc.*,
           CASE WHEN calc.preclosed_at IS NOT NULL THEN 'Preclosed'
+               WHEN calc.pending_excess_request_id IS NOT NULL THEN 'Approval Pending'
                WHEN calc.is_closed THEN 'Completed'
                ELSE 'Pending' END AS status
         FROM calc
         WHERE ${tab === 'history'
-          ? 'calc.is_closed AND calc.po_pending_qty < 0.00005'
-          : 'NOT (calc.is_closed AND calc.po_pending_qty < 0.00005)'}
+          ? 'calc.is_closed AND calc.po_pending_qty < 0.00005 AND calc.pending_excess_request_id IS NULL'
+          : 'NOT (calc.is_closed AND calc.po_pending_qty < 0.00005 AND calc.pending_excess_request_id IS NULL)'}
       `;
 
       const countRes = await db.query(`SELECT COUNT(*) FROM (${statusQuery}) t`, params);
@@ -482,6 +548,7 @@ class CommitmentPunchService {
       if (cmRes.rows.length === 0) throw new Error('Commitment not found');
       const cm = cmRes.rows[0];
       if (cm.preclosed_at) throw new Error(`Commitment ${cm.commitment_no} is already preclosed`);
+      await this.assertNoPendingExcess(client, cm);
 
       const processedRes = await client.query(
         `SELECT COALESCE(SUM(sku_weight_mt), 0) AS processed_mt FROM commitment_details WHERE commitment_id = $1`,
@@ -535,7 +602,56 @@ class CommitmentPunchService {
       if (cmRes.rows.length === 0) throw new Error('Commitment not found');
       const cm = cmRes.rows[0];
       if (cm.preclosed_at) throw new Error(`Commitment ${cm.commitment_no} is preclosed and cannot be processed`);
+      await this.assertNoPendingExcess(client, cm);
 
+      // ── Steps 2-6: validate balance, create PO detail + order ─────
+      const { detail, orderNo } = await this.processRowInTx(client, cm, data);
+
+      await client.query('COMMIT');
+
+      Logger.info(
+        `Commitment ID ${id} processed. Order ${orderNo} created in order_dispatch.`
+      );
+
+      return {
+        success: true,
+        message: `Commitment processed successfully. Order No: ${orderNo}`,
+        data: {
+          detail,
+          order_no: orderNo,
+        },
+      };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      Logger.error('Error processing commitment', error);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Throws if the commitment has an excess-quantity request waiting for approval. */
+  async assertNoPendingExcess(client, cm) {
+    const r = await client.query(
+      `SELECT id FROM commitment_excess_requests WHERE commitment_id = $1 AND status = 'Pending' LIMIT 1`,
+      [cm.id]
+    );
+    if (r.rows.length) {
+      const err = new Error(`Commitment ${cm.commitment_no} has an excess-quantity request waiting for admin approval. Approve or reject it first.`);
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+
+  /**
+   * Creates one PO row for a commitment inside the caller's transaction
+   * (cm must already be locked FOR UPDATE):
+   * commitment_details row + order_dispatch row with a fresh DO number.
+   * opts.allowExcess     — skip the "exceeds commitment pending" check (approved excess)
+   * opts.excessRequestId — stamps commitment_details.excess_request_id for tracking
+   */
+  async processRowInTx(client, cm, data = {}, opts = {}) {
+      const id = cm.id;
 
       // ── Step 2: Fetch SKU factor and calculate MT ──────────────────
       const skuQty = parseFloat(data.sku_quantity) || 0;
@@ -563,10 +679,13 @@ class CommitmentPunchService {
       const processedMt = parseFloat(processedRes.rows[0].processed_mt) || 0;
       const remainingMt = parseFloat(cm.quantity) - processedMt - (parseFloat(cm.preclose_qty) || 0);
 
-      if (requestedMt > remainingMt + 0.0001) {
-        throw new Error(
-          `Requested SKU weight (${requestedMt.toFixed(4)} MT) exceeds remaining commitment balance (${remainingMt.toFixed(4)} MT)`
+      if (!opts.allowExcess && requestedMt > remainingMt + 0.0001) {
+        const err = new Error(
+          `Requested SKU weight (${requestedMt.toFixed(4)} MT) exceeds remaining commitment balance (${remainingMt.toFixed(4)} MT). Send it for admin approval instead.`
         );
+        err.statusCode = 400;
+        err.code = 'EXCEEDS_COMMITMENT';
+        throw err;
       }
 
       // ── Step 3: Calculate delay ────────────────────────────────────
@@ -589,8 +708,8 @@ class CommitmentPunchService {
       // ── Step 5: Insert into commitment_details ─────────────────────
       const detailRes = await client.query(
         `INSERT INTO commitment_details
-          (commitment_id, actual1, delay1, po_no, po_date, sku, sku_quantity, sku_rate, order_type, transport_type, broker_name, salesperson_name, sku_weight_mt, order_type_delivery_purpose, depo_name, advance_payment, advance_ammount_to_be_taken, payment_terms, is_order_through, order_type_regular_preapproval, start_date, end_date, actual_delivery_date, upload_copy, remarks, future_period_date, order_no, ordercategory)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
+          (commitment_id, actual1, delay1, po_no, po_date, sku, sku_quantity, sku_rate, order_type, transport_type, broker_name, salesperson_name, sku_weight_mt, order_type_delivery_purpose, depo_name, advance_payment, advance_ammount_to_be_taken, payment_terms, is_order_through, order_type_regular_preapproval, start_date, end_date, actual_delivery_date, upload_copy, remarks, future_period_date, order_no, ordercategory, excess_request_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
          RETURNING *`,
         [
           id,
@@ -621,6 +740,7 @@ class CommitmentPunchService {
           data.future_period_date || null,
           orderNo,
           data.order_category || 'Sales',
+          opts.excessRequestId || null,
         ]
       );
 
@@ -680,28 +800,208 @@ class CommitmentPunchService {
         ]
       );
 
+      return { detail: detailRes.rows[0], orderNo, requestedMt };
+  }
 
-      await client.query('COMMIT');
+  // ─────────────────────────────────────────────────────────────────────────
+  // EXCESS QUANTITY APPROVAL
+  // Processing more than the commitment pending is sent to an approver. Nothing
+  // is created until it is approved; on approval every SKU row is processed in
+  // one transaction through processRowInTx (same code as a normal process).
+  // ─────────────────────────────────────────────────────────────────────────
 
-      Logger.info(
-        `Commitment ID ${id} processed. Order ${orderNo} created in order_dispatch.`
+  /** Admin / super_admin, or a user with the "can_approve_commitment_excess" feature. */
+  async canApproveExcess(user) {
+    if (!user) return false;
+    if (user.role === 'admin' || user.role === 'super_admin') return true;
+    const r = await db.query(`SELECT role, features FROM login WHERE id = $1`, [user.id]);
+    const row = r.rows[0];
+    if (!row) return false;
+    if (row.role === 'admin' || row.role === 'super_admin') return true;
+    let f = row.features;
+    if (typeof f === 'string') { try { f = JSON.parse(f); } catch { f = {}; } }
+    return !!(f && f.can_approve_commitment_excess === true);
+  }
+
+  /** Current commitment balance inside a transaction (cm locked by the caller). */
+  async balanceOf(client, cm) {
+    const r = await client.query(
+      `SELECT COALESCE(SUM(sku_weight_mt), 0) AS processed_mt FROM commitment_details WHERE commitment_id = $1`,
+      [cm.id]
+    );
+    const processed = parseFloat(r.rows[0].processed_mt) || 0;
+    const preclose = parseFloat(cm.preclose_qty) || 0;
+    const qty = parseFloat(cm.quantity) || 0;
+    return { qty, processed, preclose, pending: qty - processed - preclose };
+  }
+
+  /**
+   * Raise a request to process more than the commitment pending.
+   * data.rows = the same per-SKU payloads a normal process sends; data.reason is required.
+   */
+  async createExcessRequest(id, data = {}, user = {}) {
+    const reason = String(data.reason || '').trim();
+    const rows = Array.isArray(data.rows) ? data.rows : [];
+    const bad = (msg) => { const e = new Error(msg); e.statusCode = 400; return e; };
+    if (!reason) throw bad('Reason is required for an excess-quantity request');
+    if (!rows.length) throw bad('At least one SKU row is required');
+    if (rows.length > 50) throw bad('Too many SKU rows in one request');
+
+    await this.ensureColumns();
+    const client = await db.getClient();
+    try {
+      await client.query('BEGIN');
+      const cmRes = await client.query(`SELECT * FROM commitment_main WHERE id = $1 FOR UPDATE`, [id]);
+      if (!cmRes.rows.length) throw new Error('Commitment not found');
+      const cm = cmRes.rows[0];
+      if (cm.preclosed_at) throw bad(`Commitment ${cm.commitment_no} is preclosed and cannot be processed`);
+      await this.assertNoPendingExcess(client, cm);
+
+      // MT of every row, same formula as processRowInTx
+      let requestedMt = 0;
+      const cleanRows = [];
+      for (const row of rows) {
+        const skuQty = parseFloat(row.sku_quantity) || 0;
+        if (skuQty <= 0) throw bad('SKU quantity must be greater than 0');
+        const skuRes = await client.query(`SELECT sku_weight FROM sku_details WHERE sku_name = $1`, [row.sku]);
+        if (!skuRes.rows.length) throw bad(`SKU "${row.sku}" not found in master`);
+        const mt = ((parseFloat(skuRes.rows[0].sku_weight) || 0) / 1000) * skuQty;
+        requestedMt += mt;
+        cleanRows.push({ ...row, sku_quantity: skuQty, _mt: mt });
+      }
+
+      const bal = await this.balanceOf(client, cm);
+      if (requestedMt <= bal.pending + 0.0001) {
+        throw bad(`Requested ${requestedMt.toFixed(4)} MT is within the commitment pending (${bal.pending.toFixed(4)} MT). Process it normally.`);
+      }
+      const excessMt = requestedMt - Math.max(bal.pending, 0);
+      const maxExcessMt = bal.qty * MAX_EXCESS_PCT / 100;
+      if (excessMt > maxExcessMt + 0.0001) {
+        throw bad(`Excess of ${excessMt.toFixed(4)} MT is more than the allowed ${MAX_EXCESS_PCT}% of the commitment qty (${maxExcessMt.toFixed(4)} MT)`);
+      }
+
+      const ins = await client.query(
+        `INSERT INTO commitment_excess_requests
+          (commitment_id, commitment_no, party_name, oil_type, status, rows,
+           commitment_qty, processed_mt_at_request, preclose_mt_at_request, pending_mt_at_request,
+           requested_mt, excess_mt, reason, requested_by, requested_by_id)
+         VALUES ($1,$2,$3,$4,'Pending',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         RETURNING *`,
+        [cm.id, cm.commitment_no, cm.party_name, cm.oil_type, JSON.stringify(cleanRows),
+         bal.qty, bal.processed, bal.preclose, bal.pending,
+         requestedMt, excessMt, reason, user.username || null, user.id || null]
       );
-
+      await client.query('COMMIT');
+      Logger.info(`[COMMITMENT EXCESS] Request #${ins.rows[0].id} for ${cm.commitment_no}: ${requestedMt.toFixed(4)} MT (excess ${excessMt.toFixed(4)} MT) by ${user.username || 'unknown'}`);
       return {
         success: true,
-        message: `Commitment processed successfully. Order No: ${orderNo}`,
-        data: {
-          detail: detailRes.rows[0],
-          order_no: orderNo,
-        },
+        message: `Sent for approval: ${requestedMt.toFixed(4)} MT requested, ${excessMt.toFixed(4)} MT above the commitment pending`,
+        data: ins.rows[0],
       };
     } catch (error) {
       await client.query('ROLLBACK');
-      Logger.error('Error processing commitment', error);
+      if (error.code === '23505') { // unique index: another request was raised at the same moment
+        error.message = 'This commitment already has an excess-quantity request waiting for approval';
+        error.statusCode = 409;
+      }
+      Logger.error('Error creating commitment excess request', error);
       throw error;
     } finally {
       client.release();
     }
+  }
+
+  async listExcessRequests(filters = {}) {
+    await this.ensureColumns();
+    const where = [];
+    const params = [];
+    if (filters.status && ['Pending', 'Approved', 'Rejected'].includes(filters.status)) {
+      params.push(filters.status); where.push(`status = $${params.length}`);
+    }
+    if (filters.commitment_id) { params.push(parseInt(filters.commitment_id) || 0); where.push(`commitment_id = $${params.length}`); }
+    const res = await db.query(
+      `SELECT * FROM commitment_excess_requests
+       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+       ORDER BY (status = 'Pending') DESC, requested_at DESC
+       LIMIT 500`,
+      params
+    );
+    return { success: true, data: res.rows };
+  }
+
+  /** Approve: process every requested SKU row (above the pending) and record who approved. */
+  async approveExcessRequest(requestId, data = {}, user = {}) {
+    await this.ensureColumns();
+    const client = await db.getClient();
+    try {
+      await client.query('BEGIN');
+      const rRes = await client.query(`SELECT * FROM commitment_excess_requests WHERE id = $1 FOR UPDATE`, [requestId]);
+      if (!rRes.rows.length) throw new Error('Request not found');
+      const reqRow = rRes.rows[0];
+      if (reqRow.status !== 'Pending') {
+        const e = new Error(`This request is already ${reqRow.status.toLowerCase()}`); e.statusCode = 409; throw e;
+      }
+      const cmRes = await client.query(`SELECT * FROM commitment_main WHERE id = $1 FOR UPDATE`, [reqRow.commitment_id]);
+      if (!cmRes.rows.length) throw new Error('Commitment not found');
+      const cm = cmRes.rows[0];
+      if (cm.preclosed_at) {
+        const e = new Error(`Commitment ${cm.commitment_no} is preclosed; reject this request instead`); e.statusCode = 409; throw e;
+      }
+
+      const before = await this.balanceOf(client, cm);
+      // Re-check the limit against the balance as it is now
+      const excessNow = (parseFloat(reqRow.requested_mt) || 0) - Math.max(before.pending, 0);
+      const maxExcessMt = before.qty * MAX_EXCESS_PCT / 100;
+      if (excessNow > maxExcessMt + 0.0001) {
+        const e = new Error(`Excess is now ${excessNow.toFixed(4)} MT, more than the allowed ${MAX_EXCESS_PCT}% (${maxExcessMt.toFixed(4)} MT). Reject this request.`);
+        e.statusCode = 409; throw e;
+      }
+      const rows = Array.isArray(reqRow.rows) ? reqRow.rows : JSON.parse(reqRow.rows || '[]');
+      const orderNos = [];
+      const details = [];
+      for (const row of rows) {
+        const { _mt, ...payload } = row;
+        const { detail, orderNo } = await this.processRowInTx(client, cm, payload, { allowExcess: true, excessRequestId: reqRow.id });
+        orderNos.push(orderNo);
+        details.push(detail);
+      }
+
+      const upd = await client.query(
+        `UPDATE commitment_excess_requests
+         SET status = 'Approved', reviewed_by = $1, reviewed_by_id = $2, reviewed_at = NOW(),
+             review_remarks = $3, pending_mt_at_review = $4, order_nos = $5
+         WHERE id = $6 RETURNING *`,
+        [user.username || null, user.id || null, String(data.remarks || '').trim() || null, before.pending, orderNos, reqRow.id]
+      );
+      await client.query('COMMIT');
+      Logger.info(`[COMMITMENT EXCESS] Request #${reqRow.id} (${cm.commitment_no}) approved by ${user.username || 'unknown'}. Orders: ${orderNos.join(', ')}`);
+      return {
+        success: true,
+        message: `Approved. Order${orderNos.length > 1 ? 's' : ''} created: ${orderNos.join(', ')}`,
+        data: { request: upd.rows[0], order_nos: orderNos, details, rows },
+      };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      Logger.error('Error approving commitment excess request', error);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async rejectExcessRequest(requestId, data = {}, user = {}) {
+    const remarks = String(data.remarks || '').trim();
+    if (!remarks) { const e = new Error('Remarks are required to reject a request'); e.statusCode = 400; throw e; }
+    await this.ensureColumns();
+    const res = await db.query(
+      `UPDATE commitment_excess_requests
+       SET status = 'Rejected', reviewed_by = $1, reviewed_by_id = $2, reviewed_at = NOW(), review_remarks = $3
+       WHERE id = $4 AND status = 'Pending' RETURNING *`,
+      [user.username || null, user.id || null, remarks, requestId]
+    );
+    if (!res.rows.length) { const e = new Error('Request not found or already reviewed'); e.statusCode = 409; throw e; }
+    Logger.info(`[COMMITMENT EXCESS] Request #${requestId} rejected by ${user.username || 'unknown'}: ${remarks}`);
+    return { success: true, message: 'Request rejected', data: res.rows[0] };
   }
 
   // ─────────────────────────────────────────────────────────────────────────

@@ -126,5 +126,86 @@ const precloseCommitment = async (req, res, next) => {
   }
 };
 
-module.exports = { createCommitment, getAll, getPending, processCommitment, getDetails, precloseCommitment };
+// ─── Excess-quantity approval ────────────────────────────────────────────────
+
+const forbidden = () => { const e = new Error('You do not have permission to approve commitment excess requests'); e.statusCode = 403; return e; };
+
+/** POST /api/v1/commitment-punch/:id/excess-request — send an over-pending process for approval */
+const createExcessRequest = async (req, res, next) => {
+  try {
+    const result = await commitmentPunchService.createExcessRequest(req.params.id, req.body || {}, req.user || {});
+    return ResponseUtil.success(res, result.data, result.message, 201);
+  } catch (error) {
+    Logger.error('Error creating commitment excess request', error);
+    next(error);
+  }
+};
+
+/** GET /api/v1/commitment-punch/excess-requests?status=Pending — list requests (+ can_approve for this user) */
+const listExcessRequests = async (req, res, next) => {
+  try {
+    const { status, commitment_id } = req.query;
+    const result = await commitmentPunchService.listExcessRequests({ status, commitment_id });
+    const canApprove = await commitmentPunchService.canApproveExcess(req.user);
+    return ResponseUtil.success(res, { requests: result.data, can_approve: canApprove }, 'Excess requests fetched');
+  } catch (error) {
+    Logger.error('Error fetching commitment excess requests', error);
+    next(error);
+  }
+};
+
+/** PUT /api/v1/commitment-punch/excess-requests/:id/approve — approve and create the orders */
+const approveExcessRequest = async (req, res, next) => {
+  try {
+    if (!(await commitmentPunchService.canApproveExcess(req.user))) throw forbidden();
+    const result = await commitmentPunchService.approveExcessRequest(req.params.id, req.body || {}, req.user || {});
+
+    // Same WhatsApp notification as a normal commitment process, once per created order
+    try {
+      const targetPage = 'Approval of Order';
+      if (req.pageAccessDetails) {
+        const { rows = [], details = [], order_nos = [] } = result.data;
+        order_nos.forEach((orderNo, i) => {
+          const orderData = rows[i] || {};
+          const docDetails = {
+            stage: `🆕 *New Order (from Commitment)*`,
+            order_type: orderData.order_type || 'Regular',
+            do_date: orderData.actual_delivery_date || orderData.end_date,
+            do_number: orderNo,
+            customer_name: details[i]?.customer_name,
+            oil_type: orderData.sku,
+            order_punch_remarks: orderData.remarks,
+          };
+          whatsappShareService(docDetails, req.pageAccessDetails, targetPage)
+            .catch((err) => Logger.warn('Failed to send WhatsApp notification for approved commitment excess', err));
+        });
+      }
+    } catch (notifyError) {
+      Logger.warn('Failed to send WhatsApp notification for approved commitment excess', notifyError);
+    }
+
+    return ResponseUtil.success(res, result.data, result.message);
+  } catch (error) {
+    Logger.error('Error approving commitment excess request', error);
+    next(error);
+  }
+};
+
+/** PUT /api/v1/commitment-punch/excess-requests/:id/reject */
+const rejectExcessRequest = async (req, res, next) => {
+  try {
+    if (!(await commitmentPunchService.canApproveExcess(req.user))) throw forbidden();
+    const result = await commitmentPunchService.rejectExcessRequest(req.params.id, req.body || {}, req.user || {});
+    return ResponseUtil.success(res, result.data, result.message);
+  } catch (error) {
+    Logger.error('Error rejecting commitment excess request', error);
+    next(error);
+  }
+};
+
+module.exports = {
+  createCommitment, getAll, getPending, processCommitment, getDetails, precloseCommitment,
+  createExcessRequest, listExcessRequests, approveExcessRequest, rejectExcessRequest,
+};
+
 
